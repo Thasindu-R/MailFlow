@@ -1,2 +1,2 @@
 # MailFlow
-AI-powered email processing and automation using LangGraph.
+AI-powered email processing and automation using LangGraph
