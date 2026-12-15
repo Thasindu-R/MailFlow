@@ -221,3 +221,8 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# MailFlow: OAuth client secrets and tokens
+credentials/
+token.json
+client_secret*.json
