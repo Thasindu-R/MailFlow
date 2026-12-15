@@ -38,14 +38,22 @@ class FilterRule(BaseModel):
         return self
 
 
+DEFAULT_MODELS = {"anthropic": "claude-opus-5-5", "groq": "openai/gpt-oss-120b"}
+
+
 class LLMConfig(BaseModel):
-    model: str = "claude-opus-5-5"
+    provider: Literal["anthropic", "groq"] = "anthropic"
+    model: str | None = Field(None, description="Defaults to the provider's recommended model")
     effort: Literal["low", "medium", "high", "xhigh", "max"] = "medium"
     max_tokens: int = Field(16_000, ge=1024)
     max_body_chars: int = Field(60_000, ge=1000, description="Email text sent to the model")
-    refusal_fallback: bool = True
+    refusal_fallback: bool = Field(True, description="Anthropic only")
     timeout_seconds: float = 300
     max_retries: int = Field(4, ge=0, le=10)
+
+    @property
+    def model_id(self) -> str:
+        return self.model or DEFAULT_MODELS[self.provider]
 
 
 class GmailServerConfig(BaseModel):

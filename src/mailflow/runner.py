@@ -10,7 +10,7 @@ from collections.abc import Callable
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
 
-from .analyzer import Analyzer, ClaudeAnalyzer
+from .analyzer import Analyzer, create_analyzer
 from .config import AppConfig
 from .gmail import GmailMCPClient, GmailTools
 from .graph import Deps, build_graph, recursion_limit
@@ -52,7 +52,7 @@ async def run_once(
     log.info("Run %s started (%s)", run_id, trigger)
     gmail_factory = gmail_factory or (lambda: GmailMCPClient(cfg.gmail_server))
     try:
-        analyzer = analyzer or ClaudeAnalyzer(cfg.llm)
+        analyzer = analyzer or create_analyzer(cfg.llm)
         async with gmail_factory() as gmail:
             graph = build_graph(Deps(config=cfg, store=store, gmail=gmail, analyzer=analyzer, lease_owner=owner))
             final = await graph.ainvoke({"run_id": run_id}, {"recursion_limit": recursion_limit(cfg)})

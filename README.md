@@ -63,7 +63,9 @@ your rules, summarizes and prioritizes them with Claude, and sends the summaries
    python -m venv .venv
    .\.venv\Scripts\python.exe -m pip install -e ".[dev]"
    ```
-3. Claude API credentials: run `ant auth login`, or set `ANTHROPIC_API_KEY`.
+3. LLM API key: copy `.env.example` to `.env` in the project root and fill in the key for your provider:
+   `GROQ_API_KEY` with `llm.provider: groq`, or `ANTHROPIC_API_KEY` (or `ant auth login`) with
+   `llm.provider: anthropic`. `.env` is git-ignored.
 4. Configure:
    ```powershell
    Copy-Item config\mailflow.example.yaml config\mailflow.yaml

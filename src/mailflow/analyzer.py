@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import logging
 from typing import Any, Protocol
 
@@ -89,7 +90,7 @@ class ClaudeAnalyzer:
             # If a safety classifier declines, the API retries on a fallback model in the same call.
             extra = {"betas": ["server-side-fallback-2026-07-01"], "fallbacks": "default"}
         response = await self._client.beta.messages.parse(
-            model=self._cfg.model,
+            model=self._cfg.model_id,
             max_tokens=self._cfg.max_tokens,
             system=SYSTEM_PROMPT,
             messages=[{"role": "user", "content": build_user_message(email, rules, max_body_chars)}],
@@ -117,3 +118,77 @@ def apply_priority_hint(analysis: EmailAnalysis, hint: str | None) -> EmailAnaly
             "priority_reason": f"{analysis.priority_reason} (Raised to {hint} by the matching rule.)",
         })
     return analysis
+
+
+def strict_schema(model: type[EmailAnalysis] = EmailAnalysis) -> dict[str, Any]:
+    """JSON schema in the form strict structured outputs require: every property listed in
+    `required`, `additionalProperties: false` on every object, optional values as null unions."""
+    schema = copy.deepcopy(model.model_json_schema())
+
+    def fix(node: Any) -> None:
+        if isinstance(node, dict):
+            node.pop("title", None)
+            node.pop("default", None)
+            any_of = node.get("anyOf")
+            if any_of and all(set(o) <= {"type"} for o in any_of):
+                node.pop("anyOf")
+                node["type"] = [o["type"] for o in any_of]
+            if node.get("type") == "object" and "properties" in node:
+                node["required"] = list(node["properties"])
+                node["additionalProperties"] = False
+            for value in node.values():
+                fix(value)
+        elif isinstance(node, list):
+            for item in node:
+                fix(item)
+
+    fix(schema)
+    return schema
+
+
+class GroqAnalyzer:
+    """Same analysis through Groq (strict JSON-schema structured outputs)."""
+
+    _EFFORT = {"low": "low", "medium": "medium", "high": "high", "xhigh": "high", "max": "high"}
+
+    def __init__(self, cfg: LLMConfig, client: Any | None = None):
+        import groq
+
+        self._cfg = cfg
+        self._schema = strict_schema()
+        # Reads GROQ_API_KEY. The SDK retries 429 (honouring retry-after), 5xx and connection errors.
+        self._client = client or groq.AsyncGroq(timeout=cfg.timeout_seconds, max_retries=cfg.max_retries)
+
+    async def analyze(self, email: dict[str, Any], *, rules: list[str], priority_hint: str | None,
+                      max_body_chars: int) -> EmailAnalysis:
+        from pydantic import ValidationError
+
+        response = await self._client.chat.completions.create(
+            model=self._cfg.model_id,
+            messages=[
+                {"role": "system", "content": SYSTEM_PROMPT},
+                {"role": "user", "content": build_user_message(email, rules, max_body_chars)},
+            ],
+            response_format={
+                "type": "json_schema",
+                "json_schema": {"name": "email_analysis", "strict": True, "schema": self._schema},
+            },
+            reasoning_effort=self._EFFORT[self._cfg.effort],
+            max_completion_tokens=self._cfg.max_tokens,
+        )
+        log.debug("Groq usage for %s: %s", email.get("id"), response.usage)
+        choice = response.choices[0]
+        if choice.finish_reason == "length":
+            raise AnalysisError("analysis was cut off by max_tokens; raise llm.max_tokens")
+        content = choice.message.content or ""
+        try:
+            analysis = EmailAnalysis.model_validate_json(content)
+        except ValidationError as exc:
+            raise AnalysisError(f"model returned invalid analysis JSON: {exc.errors()[:3]}") from exc
+        return apply_priority_hint(analysis, priority_hint)
+
+
+def create_analyzer(cfg: LLMConfig) -> Analyzer:
+    if cfg.provider == "groq":
+        return GroqAnalyzer(cfg)
+    return ClaudeAnalyzer(cfg)

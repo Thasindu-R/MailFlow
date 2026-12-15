@@ -67,6 +67,13 @@ def is_fatal(exc: BaseException) -> bool:
         return True
     if isinstance(exc, TypeError) and "authentication method" in str(exc):
         return True  # the SDK found no Claude credentials at all
+    try:
+        import groq
+    except ImportError:
+        pass
+    else:
+        if isinstance(exc, (groq.AuthenticationError, groq.PermissionDeniedError, groq.NotFoundError)):
+            return True
     if isinstance(exc, GmailToolError):
         text = str(exc).lower()
         return exc.is_auth_error or "allowlist" in text or "allowed recipients" in text or "sending is disabled" in text

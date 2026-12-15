@@ -9,7 +9,7 @@ import logging
 import sys
 from logging.handlers import RotatingFileHandler
 
-from .config import AppConfig, load_config
+from .config import ROOT, AppConfig, load_config
 from .store import Store
 
 
@@ -53,12 +53,22 @@ async def _check(cfg: AppConfig) -> int:
     except Exception as exc:
         ok = False
         print(f"Gmail FAILED: {exc}")
+    name = "Groq" if cfg.llm.provider == "groq" else "Claude"
     try:
-        model = await anthropic.AsyncAnthropic().models.retrieve(cfg.llm.model)
-        print(f"Claude API OK: {model.id}")
+        if cfg.llm.provider == "groq":
+            import groq
+
+            # models.retrieve() URL-encodes the "/" in ids like openai/gpt-oss-120b, so search the list.
+            models = await groq.AsyncGroq().models.list()
+            model = next((m for m in models.data if m.id == cfg.llm.model_id), None)
+            if model is None:
+                raise LookupError(f"model {cfg.llm.model_id!r} is not available to this API key")
+        else:
+            model = await anthropic.AsyncAnthropic().models.retrieve(cfg.llm.model_id)
+        print(f"{name} API OK: {model.id}")
     except Exception as exc:
         ok = False
-        print(f"Claude API FAILED: {type(exc).__name__}: {exc}")
+        print(f"{name} API FAILED: {type(exc).__name__}: {exc}")
     print("Remember: the destination must be in the Gmail server's GMAIL_MCP_ALLOWED_RECIPIENTS.")
     return 0 if ok else 1
 
@@ -83,6 +93,10 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("show", help="Show one email's stored analysis").add_argument("message_id")
     args = parser.parse_args(argv)
 
+    # API keys (GROQ_API_KEY, ANTHROPIC_API_KEY) come from the environment or the project's .env file.
+    from dotenv import load_dotenv
+
+    load_dotenv(ROOT / ".env")
     try:
         cfg = load_config(args.config)
     except Exception as exc:
