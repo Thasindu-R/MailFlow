@@ -10,7 +10,6 @@ dependencies = [
     "google-auth>=2.35",
     "google-auth-oauthlib>=1.2",
     "google-auth-httplib2>=0.2",
-    "beautifulsoup4>=4.12",
     "pydantic>=2.8",
     "pydantic-settings>=2.4",
 ]

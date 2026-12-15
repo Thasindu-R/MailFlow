@@ -61,3 +61,34 @@ def test_header_only():
 
 def test_html_to_text_handles_br():
     assert html_to_text("line1<br>line2") == "line1\nline2"
+
+
+def test_html_to_text_handles_self_closing_br():
+    assert html_to_text("line1<br/>line2") == "line1\nline2"
+
+
+def test_html_to_text_meta_does_not_hide_body():
+    # <meta> has no end tag; it must not leave the parser ignoring the rest of the document.
+    html = '<html><head><meta charset="utf-8"><title>T</title></head><body><p>Hello</p></body></html>'
+    assert html_to_text(html) == "Hello"
+    assert html_to_text('<meta charset="utf-8"><p>Hello</p>') == "Hello"
+
+
+def test_html_to_text_drops_scripts_styles_comments():
+    html = "<style>p{}</style><script>alert(1)</script><!-- hidden --><p>Shown</p>"
+    assert html_to_text(html) == "Shown"
+
+
+def test_html_to_text_list_items():
+    assert html_to_text("<ul><li>One</li><li>Two</li></ul>") == "- One\n- Two"
+
+
+def test_html_to_text_links():
+    assert html_to_text('<a href="https://x.com/a">Pay now</a>') == "Pay now (https://x.com/a)"
+    assert html_to_text('<a href="mailto:a@b.com">Mail</a>') == "Mail"
+    # An unclosed link keeps its text.
+    assert html_to_text('<p>See <a href="https://x.com">here') == "See here (https://x.com)"
+
+
+def test_html_to_text_entities():
+    assert html_to_text("<p>A&nbsp;&amp;&nbsp;B</p>") == "A & B"

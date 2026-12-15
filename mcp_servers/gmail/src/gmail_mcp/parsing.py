@@ -9,8 +9,7 @@ from collections.abc import Callable
 from datetime import datetime, timezone
 from email.header import decode_header, make_header
 from email.utils import getaddresses
-
-from bs4 import BeautifulSoup, Comment
+from html.parser import HTMLParser
 
 from .models import Attachment, EmailAddress, EmailHeader, EmailMessage
 
@@ -63,25 +62,84 @@ def _decode_text(raw: bytes, charset: str) -> str:
         return raw.decode("utf-8", errors="replace")
 
 
-def html_to_text(html: str) -> str:
-    soup = BeautifulSoup(html, "html.parser")
-    for tag in soup(["script", "style", "head", "title", "meta", "noscript", "svg"]):
-        tag.decompose()
-    for c in soup.find_all(string=lambda s: isinstance(s, Comment)):
-        c.extract()
-    for a in soup.find_all("a", href=True):
-        href = a["href"].strip()
-        text = a.get_text(" ", strip=True)
+class _TextExtractor(HTMLParser):
+    """Collects readable text from HTML using only the standard library.
+
+    Content of `_IGNORED` elements is dropped. `meta` is not listed there: it is a void element
+    with no end tag, so counting it would leave the parser ignoring the rest of the document.
+    Comments are dropped because `handle_comment` is not overridden.
+    """
+
+    _IGNORED = {"script", "style", "head", "title", "noscript", "svg"}
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.output: list[str] = []
+        self.ignored_depth = 0
+        self.links: list[tuple[str, list[str]]] = []  # open <a> elements: (href, text chunks)
+
+    def _write(self, text: str) -> None:
+        if self.links:
+            self.links[-1][1].append(text)
+        else:
+            self.output.append(text)
+
+    def _close_link(self) -> None:
+        href, chunks = self.links.pop()
+        text = " ".join("".join(chunks).split())
         if href.startswith(("http://", "https://")) and text and href not in text:
-            a.replace_with(f"{text} ({href})")
-    for br in soup.find_all("br"):
-        br.replace_with("\n")
-    for tag in soup.find_all(_BLOCK_TAGS):
-        tag.insert_before("\n")
-        tag.insert_after("\n")
-    for li in soup.find_all("li"):
-        li.insert(0, "- ")
-    return normalize_text(soup.get_text())
+            text = f"{text} ({href})"
+        self._write(text)
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag in self._IGNORED:
+            self.ignored_depth += 1
+            return
+        if self.ignored_depth:
+            return
+        if tag == "a":
+            href = dict(attrs).get("href") or ""
+            self.links.append((href.strip(), []))
+        elif tag == "br":
+            self._write("\n")
+        if tag in _BLOCK_TAGS:
+            self._write("\n")
+        if tag == "li":  # after the newline, so the marker starts the item's line
+            self._write("- ")
+
+    def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag in self._IGNORED:  # <svg/> and the like: nothing to ignore
+            return
+        self.handle_starttag(tag, attrs)
+        if tag != "br":  # <br/> already wrote its newline
+            self.handle_endtag(tag)
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag in self._IGNORED:
+            self.ignored_depth = max(0, self.ignored_depth - 1)
+            return
+        if self.ignored_depth:
+            return
+        if tag == "a" and self.links:
+            self._close_link()
+        if tag in _BLOCK_TAGS and tag != "li":  # the next item starts its own line
+            self._write("\n")
+
+    def handle_data(self, data: str) -> None:
+        if not self.ignored_depth:
+            self._write(data)
+
+    def text(self) -> str:
+        while self.links:  # unclosed <a>: keep its text rather than lose it
+            self._close_link()
+        return "".join(self.output)
+
+
+def html_to_text(html: str) -> str:
+    parser = _TextExtractor()
+    parser.feed(html)
+    parser.close()
+    return normalize_text(parser.text())
 
 
 def normalize_text(text: str) -> str:
