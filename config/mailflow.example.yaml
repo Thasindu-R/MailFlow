@@ -1,0 +1,63 @@
+# MailFlow configuration. Copy to config/mailflow.yaml and edit.
+
+# Where summaries are sent. Must also be listed in the Gmail MCP server's
+# GMAIL_MCP_ALLOWED_RECIPIENTS (mcp_servers/gmail/.env), or sending is refused.
+destination_email: summaries@example.com
+
+# per_email: one summary email per matching email
+# digest:    one email per run listing every matching email, most urgent first
+delivery_mode: per_email
+
+# Monitoring conditions. An email is processed if it matches at least one enabled rule.
+#   senders:           full addresses, domains (example.com / @example.com) or display-name fragments
+#   subject_keywords:  words or phrases matched as whole words in the Subject header
+#   match_mode:        any = sender OR keyword; all = a sender AND a keyword
+#   priority_hint:     minimum priority for matches (the LLM may rank higher, never lower)
+#   unread_only, labels, extra_query (raw Gmail search syntax) are optional
+rules:
+  - name: billing
+    senders: ["billing@vendor.com", "@mybank.com"]
+    subject_keywords: ["invoice", "payment due", "receipt"]
+    match_mode: any
+    priority_hint: medium
+
+  - name: manager-urgent
+    senders: ["manager@company.com"]
+    subject_keywords: ["urgent", "action required", "asap"]
+    match_mode: all
+    priority_hint: high
+
+  - name: security-alerts
+    subject_keywords: ["security alert", "new sign-in", "password reset"]
+    priority_hint: high
+
+# Scheduling and limits
+poll_interval_seconds: 300   # monitor mode: seconds between runs
+lookback: 7d                 # only consider mail newer than this (Gmail newer_than syntax: 2d, 1m, 1y)
+max_emails_per_run: 20       # the rest is picked up by the next run
+max_attempts: 3              # failed attempts per email before giving up (see `mailflow retry`)
+
+# Duplicate prevention: processed emails get this Gmail label and are excluded from later searches.
+processed_label: MailFlow/Processed
+mark_as_read: false
+ignore_own_messages: true    # skip mail sent by the monitored account (e.g. MailFlow's own summaries)
+subject_prefix: "[MailFlow]"
+
+# Storage (relative paths are relative to the project root)
+database_path: data/mailflow.db
+log_dir: logs
+log_level: INFO
+
+llm:
+  model: claude-opus-5-5
+  effort: medium             # low | medium | high | xhigh | max
+  max_tokens: 16000
+  max_body_chars: 60000      # longer emails are cut and the summary says so
+  refusal_fallback: true     # if a safety classifier declines, retry on a fallback model in the same call
+  max_retries: 4             # SDK retries for rate limits, overloads and network errors
+
+# How to start the Gmail MCP server. Defaults to mcp_servers/gmail/.venv/... with cwd mcp_servers/gmail.
+# gmail_server:
+#   command: C:/path/to/MailFlow/mcp_servers/gmail/.venv/Scripts/gmail-mcp.exe
+#   cwd: C:/path/to/MailFlow/mcp_servers/gmail
+#   call_timeout_seconds: 120

@@ -226,3 +226,8 @@ __marimo__/
 credentials/
 token.json
 client_secret*.json
+
+# MailFlow agent: local config, database and logs
+config/mailflow.yaml
+data/
+logs/
