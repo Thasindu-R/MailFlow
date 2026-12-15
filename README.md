@@ -1,7 +1,10 @@
 # MailFlow
 
 Agentic Email Monitoring & Intelligence System. MailFlow watches a Gmail inbox for emails that match
-your rules, summarizes and prioritizes them with Claude, and sends the summaries to an address you choose.
+your rules, summarizes and prioritizes them with an LLM (Groq or Claude), and sends the summaries to an address you choose.
+
+For a detailed walkthrough of the system flow, rule matching, MCP, APIs and a LangGraph/LangChain audit,
+see the [technical overview](docs/MailFlow-Technical-Overview.md).
 
 ## Architecture
 
