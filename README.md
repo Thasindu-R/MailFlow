@@ -99,3 +99,6 @@ Logs are written to `logs/mailflow.log` (rotated) and to the database's `events`
 .\.venv\Scripts\python.exe -m pytest                      # agent (fake Gmail + fake LLM)
 cd mcp_servers\gmail; .\.venv\Scripts\python.exe -m pytest  # Gmail MCP server
 ```
+
+cd C:\Users\thasindur\MailFlow
+.\.venv\Scripts\mailflow.exe monitor
