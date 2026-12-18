@@ -74,7 +74,7 @@ Each email row has two columns that drive everything:
    - `max_results: max_emails_per_run`. If Gmail returns a next page, the run is marked `capped`.
 5. **Each search hit is filtered again:**
    - Mail from the account itself is skipped.
-   - **`rule_matches`** re-checks the hit against the exact rule. Gmail's search is word-based and lenient, so this step is needed. An `all` rule needs both a sender match and a keyword match.
+   - **`rule_matches`** re-checks the hit against the exact rule. Gmail's search is word-based and lenient, so this step is needed. An `all` rule needs both a sender match and a keyword match. See [section 6](#6-searching-gmail-how-rules-are-checked).
    - Emails already `done` or `dead` in the store are skipped.
 6. **Combining results.** An email matched by several rules becomes one `EmailRecord` that lists all the rules. It keeps the highest `priority_hint` among them.
 7. **Saving.** `upsert_discovered` stores new emails as `pending`/`active`, and merges the rule list into emails it already knew.
@@ -124,7 +124,7 @@ It calls `gmail_get_message` with `max_body_chars` (default 60,000). The server 
   - `render_single` ([render.py](../src/mailflow/render.py)) builds the subject `[MailFlow] [HIGH] Original subject`, a plain-text body and an HTML card. All text taken from the email is HTML-escaped.
   - `gmail_send_email` sends it to `destination_email`.
   - `mark_delivered` saves the sent message's id and moves the email to stage `delivered`.
-- **`digest` mode:** it adds the id to `digest_ready` and stops this email's pass for now; the email stays `analyzed`. The sending happens in `finalize`.
+- **`digest` mode:** it adds the id to `digest_ready` and stops this email's pass for now; the email stays `analyzed`. The sending happens in `finalize`. See [section 7](#7-delivery-modes-per_email-and-digest).
 
 The **Gmail MCP server enforces its own safety checks** when sending ([server.py](../mcp_servers/gmail/src/gmail_mcp/server.py)):
 - Sending must be turned on (`GMAIL_MCP_ENABLE_SEND`).
@@ -184,6 +184,247 @@ Back in `run_once`:
 You can inspect the results with `mailflow runs`, `mailflow events <run_id>`, `mailflow history` and `mailflow show <id>`.
 
 **`monitor`** repeats this every `poll_interval_seconds` (default 300). After consecutive `failed` runs it waits longer each time: `interval × 2^failures`, at most 1 hour. A single successful run resets the wait. `partial` runs don't count as failures.
+
+---
+
+## 6. Searching Gmail: how rules are checked
+
+### One search per rule, matched by Gmail
+
+MailFlow doesn't go through the inbox checking each email against each rule. **Gmail does the matching on its side.** MailFlow sends one search query per rule, and Gmail returns only the emails that match that query.
+
+`build_query` ([query.py](../mcp_servers/gmail/src/gmail_mcp/query.py)) turns each rule into a Gmail search string. For example, a `billing` rule becomes:
+
+```
+in:inbox (from:vendor.com OR subject:invoice) newer_than:7d -label:MailFlow-Processed
+```
+
+For each search, `gmail_search_messages` ([server.py](../mcp_servers/gmail/src/gmail_mcp/server.py)):
+1. Makes **one call** that returns the ids of the matching messages.
+2. Makes **one small call per hit** to fetch that message's headers (subject, sender, date). The body isn't included.
+3. Re-checks each hit's sender and subject against the rule exactly (`match_info`) and reports the result in a `match` field.
+
+Emails that match no rule are never downloaded or looked at by MailFlow.
+
+### Example: 5 new emails, 3 rules
+
+| | billing | boss | security |
+|---|---|---|---|
+| Invoice from vendor | ✔ | | |
+| URGENT from boss | | ✔ | |
+| "Invoice" from boss, marked urgent | ✔ | ✔ | |
+| Newsletter | | | |
+| Lunch invite | | | |
+
+| Step | Calls |
+|---|---|
+| Searches (one per rule) | 3 |
+| Header fetches (one per hit) | 2 + 2 + 0 = 4 |
+| Full email fetches (one per unique email) | **3** |
+| LLM analyses | **3** |
+| Summaries | **3** (or one digest) |
+
+- The newsletter and the lunch invite are never touched; Gmail didn't return them.
+- The email that matched two rules **shows up in two searches**, so its headers are fetched twice. MailFlow then merges it into one record, with `matched_rules: ["billing", "boss"]`. It's still **downloaded once, analyzed once and summarized once**.
+
+Two more details:
+- **Searches are skipped entirely when nothing is new.** Before searching, MailFlow makes **one** history call. If no mail arrived since the last run, none of the searches run.
+- **A search doesn't only cover "new" mail.** It covers inbox mail from the `lookback` period (default 7 days) that doesn't yet have the `MailFlow/Processed` label. That's how anything missed earlier still gets picked up.
+
+So the work grows with **the number of rules plus the number of matching emails**, not with rules × all emails in the inbox.
+
+### Why MailFlow checks the results again
+
+Gmail's search answers "probably matches", and MailFlow needs "definitely matches" before it spends an LLM call and sends a summary. The re-check costs nothing extra: it only uses the sender and subject headers that the search already returned.
+
+Gmail search was built to help people find mail, so it's generous. It breaks text into words and matches the words, not the exact string. Some cases where that can disagree with a rule:
+
+| Rule says | Gmail query | Gmail may also return | Exact rule check |
+|---|---|---|---|
+| sender `vendor.com` | `from:vendor.com` | Mail whose **display name** contains "vendor.com", e.g. `"vendor.com Support" <scam@evil.net>` | Domain must be `vendor.com` or a subdomain of it ✘ |
+| sender `billing@vendor.com` | `from:billing@vendor.com` | Mail where those words appear in a different part of the address | Address must be exactly equal ✘ |
+| keyword `invoice` | `subject:invoice` | Close variants that Gmail treats as matching | Whole word, case-insensitive ✔/✘ |
+| sender `boss` (a name fragment) | `from:boss` | Similar loose hits | Fragment must appear in the name or address |
+
+The exact checks are `sender_matches` and `keyword_matches` in [query.py](../mcp_servers/gmail/src/gmail_mcp/query.py). The first row matters for security: **a display name is easy to fake**, so trusting Gmail alone could let a scam email through a "trusted sender" rule.
+
+The check matters because:
+- **Cost.** Each false match means a full email download and an LLM call.
+- **Noise.** Each false match also produces an unwanted summary, which defeats the point of rules.
+- **Trust in priority hints.** Rules can raise priority (`boss` → at least `high`). A false match would wrongly mark an email as urgent.
+- **`all` rules stay strict.** Requiring both a sender and a keyword only works if each part is checked exactly. In the tests, "Hello" from the boss and the "Lunch? loose" hit are both dropped here.
+
+The work is split between the two sides:
+1. **The Gmail MCP server** runs the search and fills in the `match` field, listing which of the rule's senders and keywords really matched.
+2. **MailFlow** reads that field and decides using the rule's `match_mode` (`rule_matches` in [graph.py](../src/mailflow/graph.py)):
+   - `any`: at least one sender **or** one keyword really matched
+   - `all`: at least one sender **and** one keyword really matched
+
+The server reports the facts and MailFlow applies its own rule logic, so the server stays a general-purpose Gmail tool.
+
+One exception: a rule built only from `extra_query` (raw Gmail syntax, no senders or keywords) has nothing to re-check against, so MailFlow trusts Gmail's result as-is.
+
+In short: **Gmail narrows the inbox down quickly, then MailFlow confirms each hit exactly.**
+
+### Unfinished emails are retried before new ones
+
+When a run starts, `discover` looks at both kinds of email in this order:
+
+```
+1. gmail_get_profile            → who am I? what's Gmail's current history id?
+2. store.resumable(...)         → which emails from earlier runs are unfinished?   (database)
+3. history check / search       → is there new mail matching the rules?           (Gmail)
+4. build the queue              → unfinished first, then new
+```
+
+- **Unfinished emails come from the local database**, not Gmail. These are emails that failed or were interrupted, aren't `dead`, and still have attempts left, oldest first.
+- **The queue is `resumable + new`**, with duplicates removed. An email that failed last time can also turn up in the new search, because it hasn't been labelled `Processed` yet, and it should only be queued once. The queue is then cut to `max_emails_per_run`.
+- **Retries resume, they don't restart.** An email that already has its analysis goes straight to `deliver`. One whose summary was already sent goes straight to `mark`.
+- **The queue only exists while a run is going.** It's rebuilt at the start of each run. The database is where failed emails are remembered between runs.
+
+One side effect: retries take up room in the per-run limit first. If several emails keep failing, they can push new mail to the next run. This only lasts until they run out of attempts (`max_attempts`, default 3) and are marked `dead`. After that they're skipped until someone runs `mailflow retry`.
+
+---
+
+## 7. Delivery modes: `per_email` and `digest`
+
+### Why it's called "digest"
+
+A **digest** is a collection of several items gathered into one document, like a mailing-list digest ("12 new posts") or a daily news roundup. MailFlow's digest mode **gathers all the summaries from one run into a single email**, so the reader doesn't get one email per summary.
+
+An analogy: a secretary checks the mailbox every few minutes and reads each important letter.
+- **Per-email mode:** after each letter, they hand over a note about it. Five letters means five notes.
+- **Digest mode:** they read all five letters first, then hand over **one page** listing all five, with the most urgent at the top.
+
+The reading is the same in both modes. **Only the delivery is different.**
+
+### The two workflows side by side
+
+With 3 matching emails in one run:
+
+```
+PER-EMAIL MODE                          DIGEST MODE
+──────────────                          ───────────
+Check Gmail → finds 3 emails            Check Gmail → finds 3 emails
+
+Email 1: read → summarize → SEND ✉      Email 1: read → summarize → put on pile
+         → label "Processed"            Email 2: read → summarize → put on pile
+Email 2: read → summarize → SEND ✉      Email 3: read → summarize → put on pile
+         → label "Processed"
+Email 3: read → summarize → SEND ✉      All done? Sort the pile: most urgent first
+         → label "Processed"            → SEND ONE email ✉ with all 3 summaries
+                                        → label all 3 "Processed"
+
+Result: 3 emails                        Result: 1 email
+```
+
+In digest mode, step by step:
+1. **Check.** Search Gmail for emails that match the rules.
+2. **Read and summarize each one.** Each email goes to the LLM, which returns a summary, a priority, deadlines and action items. The result is saved in the database.
+3. **Hold instead of sending.** `deliver` puts each email on the `digest_ready` pile. Nothing is sent yet.
+4. **Sort the pile.** `render_digest` ([render.py](../src/mailflow/render.py)) orders it critical → high → medium → low, then oldest first within the same priority.
+5. **Send one email** from `finalize`, with a subject like `[MailFlow] Digest: 3 emails (1 need attention)`. "Need attention" counts the critical and high-priority emails.
+6. **Label the originals** in Gmail as `MailFlow/Processed`, so they're never summarized again.
+
+This happens once per **run**. In `monitor` mode a run happens every `poll_interval_seconds` (300 by default), so there is **at most one digest per check**, and only when something new matched.
+
+### How MailFlow knows which mode to use
+
+MailFlow doesn't decide on its own. The mode comes from one line in `config/mailflow.yaml`:
+
+```yaml
+delivery_mode: per_email     # or: digest
+```
+
+1. **At startup** the file is loaded into `AppConfig` ([config.py](../src/mailflow/config.py)) as `delivery_mode: Literal["per_email", "digest"] = "per_email"`. That means:
+   - **Only two values are allowed.** A typo such as `digests` stops MailFlow at startup with a configuration error.
+   - **If the line is missing, it uses `per_email`.**
+   - **The value stays the same for the whole run.** Changing the file while `monitor` is running has no effect until it is restarted.
+2. **For every email**, `deliver` checks `cfg.delivery_mode`. In `digest` mode it adds the email to the pile; in `per_email` mode it sends the summary straight away.
+3. **At the end of every run**, `finalize` sends whatever is on the pile. In per-email mode the pile is always empty, so it sends nothing. It doesn't check the setting again.
+
+```
+config/mailflow.yaml          delivery_mode: digest
+        │
+        ▼  (read once, at startup)
+cfg.delivery_mode
+        │
+        ▼  (checked for every email)
+deliver step ──── "per_email" ──► send this summary now
+        │
+        └──────── "digest" ─────► add to pile ──► finalize sends one email at the end
+```
+
+### Why have digest mode, and what it costs
+
+What it gives:
+- **Less inbox clutter.** One message per run, not one per email.
+- **Urgent items first.** The subject shows how many need attention, so the reader can tell at a glance whether to open it now.
+- **Everything in one place.** The whole batch can be scanned at once.
+- **Fewer sends.** One `gmail_send_email` call per run, not one per email.
+
+What it costs:
+- **Slower alerts.** Nothing is sent until every email in the run has been fetched and analyzed. A critical email waits behind the rest of the batch. With `per_email` it would be sent as soon as its own analysis finished.
+- **All-or-nothing sending.** If the digest send fails, every email in it records a failure and is retried next run. In `per_email` mode, one failed send affects only one email.
+- **"Per run" isn't a schedule.** With the default 300-second interval, a digest can arrive every 5 minutes whenever new mail keeps arriving. It batches what arrived between polls; it isn't a daily summary.
+
+Rule of thumb:
+
+| Goal | Mode |
+|---|---|
+| Hear about each important email as soon as possible | `per_email` (the default) |
+| Fewer emails, with everything in one place | `digest` |
+
+Digest mode is most useful with a longer interval, such as `poll_interval_seconds: 3600` (hourly), which gives **one roundup per hour**.
+
+### Digest mode in a dry run
+
+A dry run with the fake Gmail and fake LLM from the tests (no network, no real email) showed:
+
+| Run | Situation | Result |
+|---|---|---|
+| 1 | Four matching emails (critical, high, medium, low) plus one that matches no rule | All four analyzed one by one, then **one** digest sent: `Digest: 4 emails (2 need attention)`, ordered critical → high → medium → low |
+| 2 | No new mail | History shows nothing new: no search, no LLM call, no email |
+| 3 | One new email, but the send fails | Run ends `partial`; the email is left `failed:analyzed` with its analysis kept |
+| 4 | Next run | The email goes straight to delivery, **no second LLM call**, and a one-email digest is sent |
+
+---
+
+## 8. Common questions
+
+### Does MailFlow skip emails a person has already read?
+
+Not by default. Each rule has an `unread_only` option, and it defaults to `false`. With it off, matching emails are summarized whether or not someone has read them.
+
+To skip read emails for a rule:
+
+```yaml
+rules:
+  - name: billing
+    senders: ["billing@vendor.com"]
+    subject_keywords: ["invoice"]
+    unread_only: true
+```
+
+This adds `is:unread` to that rule's Gmail search, so Gmail leaves out opened emails. Other rules are unaffected.
+
+Limits:
+- **Read status is only checked once, when MailFlow first finds the email.** If something fails partway, the next run retries it from the database, even if it has been read in the meantime.
+- **Reading an email while a run is in progress doesn't stop it.** Once found, it goes on to be fetched, summarized and sent.
+- **`mark_as_read` doesn't interfere.** It only matters after MailFlow finishes an email, and finished emails are already excluded by the `MailFlow/Processed` label.
+
+### Are several emails from the same sender combined into one summary?
+
+No. Each email is fetched, analyzed and summarized on its own. Nothing groups emails by sender or by conversation thread; `thread_id` is stored but not used.
+
+With 8 matching emails from the same address:
+
+| Mode | Result |
+|---|---|
+| `per_email` | 8 separate summary emails |
+| `digest` | 1 email containing 8 separate summary blocks, sorted by priority and then oldest first. They're in the same email but still summarized one by one, and the same sender's emails aren't kept next to each other if their priorities differ. |
+
+Either way there are 8 LLM calls. If the emails are a back-and-forth conversation, each summary describes only its own message, so context is repeated. `max_emails_per_run` (default 20) still applies, so a large batch from one sender can push other emails to the next run.
 
 ---
 
